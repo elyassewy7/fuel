@@ -37,6 +37,6 @@ export async function POST(req) {
     const d = JSON.parse(res.text);
     return Response.json({ name: d.name, calories: Math.round(d.calories), protein: Math.round(d.protein) });
   } catch (e) {
-    return Response.json({ error: "AI estimate failed. Try again." }, { status: 500 });
+    return Response.json({ error: "AI error: " + String(e?.message || e).slice(0, 200) }, { status: 500 });
   }
 }
