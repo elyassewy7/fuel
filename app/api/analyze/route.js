@@ -1,5 +1,9 @@
 import { GoogleGenAI, Type } from "@google/genai";
 
+export const maxDuration = 60;
+
+const MODELS = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.8-flash"];
+
 export async function POST(req) {
   try {
     const { text, image } = await req.json();
@@ -16,25 +20,33 @@ export async function POST(req) {
         (text ? ` Description: ${text}` : ""),
     });
 
-    const res = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
-      contents: [{ role: "user", parts }],
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            name: { type: Type.STRING },
-            calories: { type: Type.NUMBER },
-            protein: { type: Type.NUMBER },
-          },
-          required: ["name", "calories", "protein"],
+    const config = {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          name: { type: Type.STRING },
+          calories: { type: Type.NUMBER },
+          protein: { type: Type.NUMBER },
         },
+        required: ["name", "calories", "protein"],
       },
-    });
+    };
 
-    const d = JSON.parse(res.text);
-    return Response.json({ name: d.name, calories: Math.round(d.calories), protein: Math.round(d.protein) });
+    let lastErr;
+    for (const model of MODELS) {
+      try {
+        const call = ai.models.generateContent({ model, contents: [{ role: "user", parts }], config });
+        const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error("Gemini took too long")), 15000));
+        const res = await Promise.race([call, timeout]);
+        const d = JSON.parse(res.text);
+        return Response.json({ name: d.name, calories: Math.round(d.calories), protein: Math.round(d.protein) });
+      } catch (e) {
+        lastErr = e;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+    throw lastErr;
   } catch (e) {
     return Response.json({ error: "AI error: " + String(e?.message || e).slice(0, 200) }, { status: 500 });
   }
