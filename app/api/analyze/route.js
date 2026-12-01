@@ -17,7 +17,7 @@ export async function POST(req) {
     });
 
     const res = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
+      model: "gemini-3.8-flash",
       contents: [{ role: "user", parts }],
       config: {
         responseMimeType: "application/json",
@@ -30,7 +30,6 @@ export async function POST(req) {
           },
           required: ["name", "calories", "protein"],
         },
-        thinkingConfig: { thinkingBudget: 0 },
       },
     });
 
