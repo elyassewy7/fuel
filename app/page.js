@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { store, today, uid } from "@/lib/storage";
+import { putPhoto, getPhoto, deletePhoto, photoStats, resizePhoto, sharePhoto } from "@/lib/photos";
 
 const n = (v) => Math.round(Number(v) || 0);
 const iso = (x) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
@@ -27,13 +28,33 @@ function Bar({ label, value, goal, unit, color }) {
 
 const inp = "w-full rounded-xl bg-zinc-800 px-3 py-3 text-base outline-none focus:ring-2 focus:ring-emerald-500";
 
-function Editor({ title, item, noName, onSave, onDelete, onClose }) {
+function Thumb({ id }) {
+  const [u, setU] = useState(null);
+  useEffect(() => {
+    let url;
+    getPhoto(id).then((b) => { if (b) { url = URL.createObjectURL(b); setU(url); } });
+    return () => url && URL.revokeObjectURL(url);
+  }, [id]);
+  return u ? <img src={u} alt="" className="w-11 h-11 rounded-lg object-cover mr-3" /> : null;
+}
+
+function Editor({ title, item, noName, hasPhoto, onSave, onDelete, onClose }) {
+  const [photo, setPhoto] = useState(null);
+  const [changed, setChanged] = useState(false);
+  const [url, setUrl] = useState(null);
+  useEffect(() => { if (hasPhoto && item.id) getPhoto(item.id).then((b) => b && setPhoto(b)); }, []);
+  useEffect(() => {
+    if (!photo) { setUrl(null); return; }
+    const u = URL.createObjectURL(photo);
+    setUrl(u);
+    return () => URL.revokeObjectURL(u);
+  }, [photo]);
   const [f, setF] = useState({ name: item.name ?? "", calories: item.calories ?? "", protein: item.protein ?? "" });
   const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
   const ok = (noName || f.name.trim()) && f.calories !== "" && f.protein !== "";
   return (
     <div className="fixed inset-0 z-50 bg-black/70 flex items-end" onClick={onClose}>
-      <div className="w-full max-w-md mx-auto bg-zinc-900 rounded-t-3xl p-5 pb-8 space-y-3" onClick={(e) => e.stopPropagation()}>
+      <div className="w-full max-w-md mx-auto bg-zinc-900 rounded-t-3xl p-5 pb-8 space-y-3 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
         <h2 className="font-semibold text-lg">{title}</h2>
         {!noName && <input className={inp} placeholder="Name (e.g. Burger)" value={f.name} onChange={set("name")} />}
         <div className="flex gap-3">
@@ -44,11 +65,28 @@ function Editor({ title, item, noName, onSave, onDelete, onClose }) {
             <input className={inp} inputMode="decimal" value={f.protein} onChange={set("protein")} />
           </label>
         </div>
+        {hasPhoto && (
+          url ? (
+            <div className="space-y-2">
+              <img src={url} alt="" className="w-full h-44 object-cover rounded-xl" />
+              <div className="flex gap-2 text-sm">
+                <button className="flex-1 py-2 rounded-xl bg-sky-500/20 text-sky-300" onClick={() => sharePhoto(photo)}>Send to Gemini / share</button>
+                <button className="px-4 py-2 rounded-xl bg-zinc-800 text-zinc-300" onClick={() => { setPhoto(null); setChanged(true); }}>Remove</button>
+              </div>
+            </div>
+          ) : (
+            <label className="block text-center py-3 rounded-xl bg-zinc-800 text-sm">
+              📷 Add photo
+              <input type="file" accept="image/*" className="hidden"
+                onChange={async (e) => { const f = e.target.files?.[0]; if (f) { setPhoto(await resizePhoto(f)); setChanged(true); } }} />
+            </label>
+          )
+        )}
         <div className="flex gap-3 pt-2">
           {onDelete && <button className="px-4 py-3 rounded-xl bg-red-500/20 text-red-400" onClick={onDelete}>Delete</button>}
           <button className="flex-1 py-3 rounded-xl bg-zinc-800" onClick={onClose}>Cancel</button>
           <button disabled={!ok} className="flex-1 py-3 rounded-xl bg-emerald-500 text-black font-semibold disabled:opacity-40"
-            onClick={() => onSave({ name: f.name.trim(), calories: n(f.calories), protein: n(f.protein) })}>Save</button>
+            onClick={() => onSave({ name: f.name.trim(), calories: n(f.calories), protein: n(f.protein) }, changed ? { blob: photo } : null)}>Save</button>
         </div>
       </div>
     </div>
@@ -95,6 +133,8 @@ export default function Home() {
   const [tab, setTab] = useState("today");
   const [date, setDate] = useState(today());
   const [range, setRange] = useState(14);
+  const [pv, setPv] = useState(0);
+  const [ps, setPs] = useState({ count: 0, bytes: 0 });
 
   const refresh = async () => setAll(await store.getAllMeals());
   useEffect(() => {
@@ -102,9 +142,12 @@ export default function Home() {
       setPresets(await store.getPresets());
       setTargets(await store.getTargets());
       await refresh();
+      navigator.storage?.persist?.();
       setReady(true);
     })();
   }, []);
+
+  useEffect(() => { if (tab === "history") photoStats().then(setPs); }, [tab, pv]);
 
   const t = today();
   const meals = all.filter((m) => m.date === date).sort((a, b) => a.ts - b.ts);
@@ -113,18 +156,30 @@ export default function Home() {
   const addMeal = async (m) => { await store.addMeal({ date, ...m }); await refresh(); };
   const savePresets = async (list) => { setPresets(list); await store.savePresets(list); };
 
-  async function onEditorSave(v) {
+  async function purge(days) {
+    const cutoff = shift(t, -days);
+    const ids = all.filter((m) => m.date < cutoff).map((m) => m.id);
+    if (!confirm(`Delete photos from meals older than ${days} days? The calories and protein stay.`)) return;
+    for (const id of ids) await deletePhoto(id);
+    setPv((x) => x + 1);
+  }
+
+  async function onEditorSave(v, pc) {
     const { kind, item } = editor;
-    if (kind === "newmeal") await addMeal(v);
+    if (kind === "newmeal") await addMeal({ id: item.id, ...v });
     else if (kind === "meal") { await store.updateMeal(item.id, v); await refresh(); }
     else if (kind === "preset") await savePresets(presets.map((p) => (p.id === item.id ? { ...p, ...v } : p)));
     else if (kind === "newpreset") await savePresets([...presets, { id: uid(), ...v }]);
-    else if (kind === "targets") { const nt = { calories: v.calories, protein: v.protein }; setTargets(nt); await store.saveTargets(nt); }
+    if (pc && (kind === "newmeal" || kind === "meal")) {
+      if (pc.blob) await putPhoto(item.id, pc.blob); else await deletePhoto(item.id);
+      setPv((x) => x + 1);
+    }
+    if (kind === "targets") { const nt = { calories: v.calories, protein: v.protein }; setTargets(nt); await store.saveTargets(nt); }
     setEditor(null);
   }
   async function onEditorDelete() {
     const { kind, item } = editor;
-    if (kind === "meal") { await store.deleteMeal(item.id); await refresh(); }
+    if (kind === "meal") { await store.deleteMeal(item.id); await deletePhoto(item.id); await refresh(); setPv((x) => x + 1); }
     else if (kind === "preset") await savePresets(presets.filter((p) => p.id !== item.id));
     setEditor(null);
   }
@@ -189,7 +244,7 @@ export default function Home() {
             <Bar label="Protein" value={eaten.p} goal={targets.protein} unit="g" color="bg-sky-500" />
           </section>
 
-          <button className="w-full py-3 rounded-xl bg-emerald-500 text-black font-semibold" onClick={() => setEditor({ kind: "newmeal", item: {} })}>
+          <button className="w-full py-3 rounded-xl bg-emerald-500 text-black font-semibold" onClick={() => setEditor({ kind: "newmeal", item: { id: uid() } })}>
             + Add meal
           </button>
 
@@ -217,7 +272,8 @@ export default function Home() {
             <ul className="space-y-2">
               {meals.map((m) => (
                 <li key={m.id} className="flex justify-between items-center rounded-xl bg-zinc-900 px-4 py-3">
-                  <div>
+                  <Thumb key={m.id + "-" + pv} id={m.id} />
+                  <div className="flex-1">
                     <div>{m.name}</div>
                     <div className="text-xs text-zinc-500">{m.calories} kcal · {m.protein}g protein</div>
                   </div>
@@ -278,12 +334,21 @@ export default function Home() {
           </section>
 
           <section className="rounded-2xl bg-zinc-900 p-4 space-y-3">
+            <h2 className="font-semibold">Photo storage</h2>
+            <p className="text-sm text-zinc-400">{ps.count} photos · {(ps.bytes / 1048576).toFixed(1)} MB</p>
+            <div className="flex gap-3">
+              <button className="flex-1 py-3 rounded-xl bg-zinc-800 text-sm" onClick={() => purge(30)}>Delete photos &gt; 30 days</button>
+              <button className="flex-1 py-3 rounded-xl bg-zinc-800 text-sm" onClick={() => purge(90)}>Delete photos &gt; 90 days</button>
+            </div>
+          </section>
+
+          <section className="rounded-2xl bg-zinc-900 p-4 space-y-3">
             <h2 className="font-semibold">Export</h2>
             <div className="flex gap-3">
               <button className="flex-1 py-3 rounded-xl bg-zinc-800" onClick={() => exportFile("csv")}>CSV (all days)</button>
               <button className="flex-1 py-3 rounded-xl bg-zinc-800" onClick={() => exportFile("json")}>Backup (JSON)</button>
             </div>
-            <p className="text-xs text-zinc-500">On iPhone, choose "Save to Files" in the share sheet.</p>
+            <p className="text-xs text-zinc-500">On iPhone, choose "Save to Files" in the share sheet. Exports do not include photos.</p>
           </section>
         </>
       )}
@@ -300,6 +365,7 @@ export default function Home() {
           title={titles[editor.kind]}
           item={editor.item}
           noName={editor.kind === "targets"}
+          hasPhoto={editor.kind === "newmeal" || editor.kind === "meal"}
           onSave={onEditorSave}
           onDelete={["meal", "preset"].includes(editor.kind) ? onEditorDelete : null}
           onClose={() => setEditor(null)}
